@@ -16,6 +16,9 @@ elif os.path.exists(os.path.join(SCRIPT_DIR, "..", "models")):
 else:
     BASE_DIR = r"c:\FAULT_DETECTION"
 
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
 MODELS_DIR = os.path.join(BASE_DIR, "models")
 MODEL_PATH = os.path.join(MODELS_DIR, "best_model.joblib")
 LE_PATH = os.path.join(MODELS_DIR, "label_encoder.joblib")
@@ -105,11 +108,14 @@ def analyze_sample(sample_dict: dict):
         'action': 'Inspect electrical connections and check operating conditions.'
     })
     
-    # ── Broadcast to Shared State & Live API (Syncs with Dashboard & User UI) ──
+    # ── Broadcast to Shared State, MQTT Broker & Live API (Syncs Terminal, Dashboard & Mobile UI) ──
+    mqtt_ok = False
     try:
         import json
+        import shutil
         import time
         latest_file = os.path.join(MODELS_DIR, "latest_terminal_prediction.json")
+        now_ts = time.time()
         payload = {
             'voltage': float(sample_dict.get('voltage', 415.0)),
             'current_r': float(ir),
@@ -118,29 +124,54 @@ def analyze_sample(sample_dict: dict):
             'rpm': float(sample_dict.get('rpm', 1440.0)),
             'power_input': float(sample_dict.get('power_input', 3700.0)),
             'power_factor': float(sample_dict.get('power_factor', 0.85)),
+            'inputs': {
+                'voltage': float(sample_dict.get('voltage', 415.0)),
+                'current_r': float(ir),
+                'current_y': float(iy),
+                'current_b': float(ib),
+                'rpm': float(sample_dict.get('rpm', 1440.0)),
+                'power_input': float(sample_dict.get('power_input', 3700.0)),
+                'power_factor': float(sample_dict.get('power_factor', 0.85)),
+            },
             'health_index': float(info['health_index']),
             'fault': pred_class,
             'location': info['location'],
             'action': info['action'],
+            'prognosis': info['prediction'],
             'severity': info['status'],
             'current_unbalance': round(unbalance_pct, 2),
-            'timestamp': time.time(),
-            'source': 'terminal'
+            'timestamp': now_ts,
+            'source': 'terminal_mqtt'
         }
         with open(latest_file, 'w') as f:
             json.dump(payload, f, indent=2)
-            
-        import requests
-        requests.post("http://localhost:8000/update-telemetry", json=payload, timeout=0.5)
 
-        # Auto-sync to GitHub so Streamlit Cloud (streamlit.app) updates live too!
+        # Publish via MQTT to telemetry, prediction (retained), and alerts topics on one connection
         try:
-            import subprocess
-            h_idx = info['health_index']
-            sync_cmd = f'git commit -am "Live sync: {pred_class} ({h_idx}%)" --no-verify && git push origin main'
-            subprocess.run(sync_cmd, shell=True, cwd=BASE_DIR, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12)
+            from mqtt_config import MQTT_BROKER, TOPIC_TELEMETRY, TOPIC_PREDICTION, TOPIC_ALERTS, publish_mqtt_batch
+            telemetry_msg = {**payload['inputs'], 'timestamp': now_ts, 'source': 'terminal_mqtt'}
+            batch = [(TOPIC_TELEMETRY, telemetry_msg), (TOPIC_PREDICTION, payload)]
+            if float(info['health_index']) < 70:
+                batch.append((TOPIC_ALERTS, payload))
+            mqtt_ok = publish_mqtt_batch(batch, retain=True, qos=1, timeout=3.0)
+        except Exception:
+            mqtt_ok = False
+
+        try:
+            import requests
+            requests.post("http://localhost:8000/update-telemetry", json=payload, timeout=0.4)
         except Exception:
             pass
+
+        # Auto-sync to GitHub only if git CLI is installed
+        if shutil.which("git"):
+            try:
+                import subprocess
+                h_idx = info['health_index']
+                sync_cmd = f'git commit -am "Live sync: {pred_class} ({h_idx}%)" --no-verify && git push origin main'
+                subprocess.run(sync_cmd, shell=True, cwd=BASE_DIR, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12)
+            except Exception:
+                pass
     except Exception:
         pass
 
@@ -156,6 +187,8 @@ def analyze_sample(sample_dict: dict):
     print(info['prediction'])
     print(f"\nRecommended Action:")
     print(info['action'])
+    if mqtt_ok:
+        print(f"\n[MQTT] Synced to broker ({MQTT_BROKER}) -> {TOPIC_PREDICTION}")
     print("\n" + "-"*50 + "\n")
 
 def main():

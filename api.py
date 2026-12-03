@@ -12,9 +12,24 @@ from pydantic import BaseModel
 import joblib
 import numpy as np
 import os
+import sys
 import json
 import time
 from pathlib import Path
+
+_API_DIR = str(Path(__file__).resolve().parent)
+if _API_DIR not in sys.path:
+    sys.path.insert(0, _API_DIR)
+
+from mqtt_config import (
+    MQTT_BROKER,
+    MQTT_PORT,
+    MQTT_WS_URL,
+    TOPIC_ALERTS,
+    TOPIC_PREDICTION,
+    TOPIC_TELEMETRY,
+    PersistentMQTTBridge,
+)
 
 # ─── Load Model & Encoder ────────────────────────────────────────────────────
 BASE = Path(__file__).parent
@@ -316,6 +331,10 @@ def update_telemetry(reading: MotorReading):
         result["probabilities"] = reading.probabilities
 
     _shared_state = result
+    try:
+        _publish_state_to_mqtt(result, source="api_http")
+    except Exception:
+        pass
     return {"status": "ok", "state": _shared_state}
 
 
@@ -324,12 +343,139 @@ def predict(reading: MotorReading):
     global _shared_state
     result = compute_prediction_result(reading)
     _shared_state = result
+    try:
+        _publish_state_to_mqtt(result, source="api_predict")
+    except Exception:
+        pass
     return result
 
 @app.get("/status")
 def get_status():
     """Returns the last prediction result for live polling."""
     return _shared_state
+
+
+@app.get("/mqtt-info")
+def mqtt_info():
+    """Returns live MQTT broker, WebSocket URL, topics, and connection state."""
+    return {
+        "broker": MQTT_BROKER,
+        "port": MQTT_PORT,
+        "ws_url": MQTT_WS_URL,
+        "topics": {
+            "telemetry": TOPIC_TELEMETRY,
+            "prediction": TOPIC_PREDICTION,
+            "alerts": TOPIC_ALERTS,
+        },
+        "connected": mqtt_bridge.connected,
+        "last_timestamp": _shared_state.get("timestamp"),
+    }
+
+
+def _persist_latest_file(state: dict, source: str = "mqtt") -> None:
+    try:
+        inputs = state.get("inputs", {})
+        flat_payload = {
+            "voltage": float(inputs.get("voltage", state.get("voltage", 415.0))),
+            "current_r": float(inputs.get("current_r", state.get("current_r", 5.25))),
+            "current_y": float(inputs.get("current_y", state.get("current_y", 5.20))),
+            "current_b": float(inputs.get("current_b", state.get("current_b", 5.28))),
+            "rpm": float(inputs.get("rpm", state.get("rpm", 1445.0))),
+            "power_input": float(inputs.get("power_input", state.get("power_input", 3180.0))),
+            "power_factor": float(inputs.get("power_factor", state.get("power_factor", 0.85))),
+            "inputs": inputs,
+            "health_index": float(state.get("health_index", 100.0)),
+            "fault": state.get("fault", "Normal"),
+            "location": state.get("location", "Motor Windings & Grid Healthy"),
+            "action": state.get("action", ""),
+            "prognosis": state.get("prognosis", ""),
+            "remaining_window": state.get("remaining_window", ""),
+            "urgency": state.get("urgency", ""),
+            "severity": state.get("severity", "NORMAL"),
+            "current_unbalance": float(state.get("current_unbalance", 0.0)),
+            "timestamp": float(state.get("timestamp", time.time())),
+            "source": source,
+        }
+        with open(BASE / "models" / "latest_terminal_prediction.json", "w") as f:
+            json.dump(flat_payload, f, indent=2)
+    except Exception:
+        pass
+
+
+def _publish_state_to_mqtt(state: dict, source: str = "api_mqtt") -> None:
+    payload = {**state, "source": source}
+    mqtt_bridge.publish(TOPIC_PREDICTION, payload, retain=True, qos=1)
+    if float(payload.get("health_index", 100)) < 70:
+        mqtt_bridge.publish(TOPIC_ALERTS, payload, retain=True, qos=1)
+
+
+def _handle_mqtt_message(topic: str, data: dict) -> None:
+    global _shared_state
+    msg_ts = float(data.get("timestamp", 0.0))
+    cur_ts = float(_shared_state.get("timestamp", 0.0))
+
+    if topic == TOPIC_TELEMETRY:
+        # Raw sensor reading arrived via MQTT -> run ML model & broadcast diagnosis
+        reading = MotorReading(
+            voltage=float(data.get("voltage", 415.0)),
+            current_r=float(data.get("current_r", 5.25)),
+            current_y=float(data.get("current_y", 5.20)),
+            current_b=float(data.get("current_b", 5.28)),
+            rpm=float(data.get("rpm", 1445.0)),
+            power_input=float(data.get("power_input", 3180.0)),
+            power_factor=float(data.get("power_factor", 0.85)),
+        )
+        result = compute_prediction_result(reading)
+        if msg_ts > 0:
+            result["timestamp"] = msg_ts
+        result["source"] = data.get("source", "mqtt_telemetry")
+        _shared_state = result
+        _persist_latest_file(result, source=result["source"])
+        # Only publish prediction if this didn't originate from an HTTP/dashboard twin publish
+        if not str(data.get("source", "")).startswith("terminal"):
+            _publish_state_to_mqtt(result, source="api_ml_inference")
+
+    elif topic == TOPIC_PREDICTION:
+        if msg_ts < cur_ts and _shared_state.get("version", 1) > 1:
+            return
+        inputs = data.get("inputs") or {
+            "voltage": float(data.get("voltage", 415.0)),
+            "current_r": float(data.get("current_r", 5.25)),
+            "current_y": float(data.get("current_y", 5.20)),
+            "current_b": float(data.get("current_b", 5.28)),
+            "rpm": float(data.get("rpm", 1445.0)),
+            "power_input": float(data.get("power_input", 3180.0)),
+            "power_factor": float(data.get("power_factor", 0.85)),
+        }
+        fault_label = str(data.get("fault", "Normal"))
+        merged = {
+            "fault": fault_label,
+            "severity": data.get("severity") or SEVERITY.get(fault_label, "NORMAL"),
+            "health_index": float(data.get("health_index", HEALTH_INDEX.get(fault_label, 100))),
+            "color": data.get("color") or COLORS.get(fault_label, "#00C851"),
+            "icon": data.get("icon") or ICONS.get(fault_label, "🟢"),
+            "location": data.get("location") or LOCATION.get(fault_label, "Unknown"),
+            "action": data.get("action") or ACTIONS.get(fault_label, "Monitor motor."),
+            "prognosis": data.get("prognosis") or PROGNOSIS.get(fault_label, "Abnormal operating parameters detected."),
+            "remaining_window": data.get("remaining_window") or REMAINING_WINDOW.get(fault_label, "Under Observation"),
+            "urgency": data.get("urgency") or URGENCY.get(fault_label, "Inspection Recommended"),
+            "current_unbalance": float(data.get("current_unbalance", calc_unbalance(inputs["current_r"], inputs["current_y"], inputs["current_b"]))),
+            "probabilities": data.get("probabilities") or _shared_state.get("probabilities", {}),
+            "inputs": inputs,
+            "timestamp": msg_ts or time.time(),
+            "version": _shared_state.get("version", 1) + 1,
+            "source": data.get("source", "mqtt"),
+        }
+        _shared_state = merged
+        _persist_latest_file(merged, source=merged["source"])
+
+
+mqtt_bridge = PersistentMQTTBridge(
+    client_id_prefix="motor_api",
+    topics=[TOPIC_TELEMETRY, TOPIC_PREDICTION],
+    on_payload=_handle_mqtt_message,
+)
+mqtt_bridge.start()
 
 
 @app.get("/model-info")

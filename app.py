@@ -9,16 +9,20 @@ import plotly.graph_objects as go
 import plotly.express as px
 from streamlit_autorefresh import st_autorefresh
 
+is_user_ui = str(st.query_params.get("view", "")).lower() == "ui"
+
 # Page Configuration
 st.set_page_config(
-    page_title="3-Phase Induction Motor Electrical Fault Detection & Diagnostic Dashboard",
+    page_title="Induction Motor — Health & Predictive Maintenance" if is_user_ui else "3-Phase Induction Motor Electrical Fault Detection & Diagnostic Dashboard",
     page_icon="⚡",
-    layout="wide",
-    initial_sidebar_state="expanded"
+    layout="centered" if is_user_ui else "wide",
+    initial_sidebar_state="collapsed" if is_user_ui else "expanded"
 )
 
 # Paths
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
 MODELS_DIR = os.path.join(BASE_DIR, "models")
 MODEL_PATH = os.path.join(MODELS_DIR, "best_model.joblib")
 LE_PATH = os.path.join(MODELS_DIR, "label_encoder.joblib")
@@ -174,6 +178,135 @@ def load_trained_artifacts():
 
 model, le, metrics = load_trained_artifacts()
 
+
+@st.cache_resource
+def get_mqtt_bridge():
+    try:
+        from mqtt_config import PersistentMQTTBridge, TOPIC_PREDICTION, TOPIC_TELEMETRY
+        bridge = PersistentMQTTBridge(
+            client_id_prefix="st_dash",
+            topics=[TOPIC_PREDICTION, TOPIC_TELEMETRY],
+        )
+        bridge.start()
+        return bridge
+    except Exception:
+        return None
+
+
+mqtt_bridge = get_mqtt_bridge()
+
+
+def fetch_latest_live_state():
+    """Return newest state across local terminal JSON, live MQTT topics, and GitHub raw."""
+    candidates = []
+    latest_file = os.path.join(MODELS_DIR, "latest_terminal_prediction.json")
+    if os.path.exists(latest_file):
+        try:
+            with open(latest_file, "r") as f:
+                candidates.append(json.load(f))
+        except Exception:
+            pass
+
+    if mqtt_bridge is not None:
+        try:
+            from mqtt_config import TOPIC_PREDICTION, TOPIC_TELEMETRY
+            for t in (TOPIC_PREDICTION, TOPIC_TELEMETRY):
+                msg = mqtt_bridge.get_latest(t)
+                if msg:
+                    flat = dict(msg)
+                    if isinstance(msg.get("inputs"), dict):
+                        for k, v in msg["inputs"].items():
+                            flat.setdefault(k, v)
+                    candidates.append(flat)
+        except Exception:
+            pass
+
+    if not candidates or not os.path.exists(os.path.join(BASE_DIR, ".git")):
+        try:
+            import urllib.request
+            import time as _pytime
+            raw_url = f"https://raw.githubusercontent.com/Sushmita-Patil123/motor-fault-detection/main/models/latest_terminal_prediction.json?nocache={int(_pytime.time())}"
+            req = urllib.request.Request(raw_url, headers={"User-Agent": "Mozilla/5.0", "Cache-Control": "no-cache"})
+            with urllib.request.urlopen(req, timeout=1.5) as resp:
+                candidates.append(json.loads(resp.read().decode("utf-8")))
+        except Exception:
+            pass
+
+    if not candidates:
+        return None
+    return max(candidates, key=lambda d: float(d.get("timestamp", 0.0)))
+
+
+# ==================== MOBILE / USER INTERFACE VIEW (?view=ui) ====================
+if is_user_ui:
+    st_autorefresh(interval=3000, key="user_ui_sync")
+    t_data = fetch_latest_live_state()
+
+    if t_data and model is not None and le is not None:
+        ui_sample = {c: float(t_data.get(c, d)) for c, d in zip(FEATURE_COLS, [415.0, 5.25, 5.20, 5.28, 1445.0, 3180.0, 0.85])}
+        pred_class = le.inverse_transform([model.predict(pd.DataFrame([ui_sample])[FEATURE_COLS])[0]])[0]
+    elif t_data:
+        pred_class = str(t_data.get("fault", "Normal"))
+    else:
+        pred_class = "Normal"
+
+    diag_info = FAULT_DETAILS.get(pred_class, FAULT_DETAILS["Normal"])
+    health_idx = float(t_data.get("health_index", diag_info["health_index"])) if t_data else diag_info["health_index"]
+
+    if pred_class == "Normal":
+        banner_bg, banner_border = "linear-gradient(90deg, #065f46 0%, #047857 100%)", "#10b981"
+    elif pred_class in ["Stator_Fault", "Single_Phasing"]:
+        banner_bg, banner_border = "linear-gradient(90deg, #7f1d1d 0%, #991b1b 100%)", "#ef4444"
+    else:
+        banner_bg, banner_border = "linear-gradient(90deg, #78350f 0%, #92400e 100%)", "#f59e0b"
+
+    st.markdown("""
+    <div style="background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%); padding: 14px 18px; border-radius: 12px; margin-bottom: 14px; border: 1px solid #334155;">
+        <h2 style="color: #f8fafc; margin: 0; font-size: 20px;">⚡ Induction Motor — Health & Maintenance UI</h2>
+    </div>
+    """, unsafe_allow_html=True)
+
+    # 1. Health Index
+    fig_ui_gauge = go.Figure(go.Indicator(
+        mode="gauge+number",
+        value=health_idx,
+        title={'text': "Health Index", 'font': {'size': 16}},
+        number={'suffix': "%", 'font': {'size': 36}},
+        gauge={
+            'axis': {'range': [0, 100]},
+            'bar': {'color': diag_info['status_color']},
+            'steps': [
+                {'range': [0, 35], 'color': '#fee2e2'},
+                {'range': [35, 65], 'color': '#fef3c7'},
+                {'range': [65, 85], 'color': '#fef9c3'},
+                {'range': [85, 100], 'color': '#d1fae5'}
+            ]
+        }
+    ))
+    fig_ui_gauge.update_layout(height=220, margin=dict(l=20, r=20, t=35, b=10))
+    st.plotly_chart(fig_ui_gauge, use_container_width=True)
+
+    # 2. Problem in Machine
+    problem_title = "No Problem (Healthy)" if pred_class == "Normal" else diag_info['status_badge']
+    st.markdown(f"""
+    <div style="background: {banner_bg}; border: 2px solid {banner_border}; border-radius: 12px; padding: 16px 18px; margin-bottom: 14px;">
+        <div style="font-size: 11px; text-transform: uppercase; letter-spacing: 1.2px; color: #f8fafc; font-weight: 700;">Problem in Machine</div>
+        <h3 style="color: #ffffff; margin: 4px 0 0 0; font-size: 20px;">{problem_title}</h3>
+        <p style="color: #e2e8f0; margin: 6px 0 0 0; font-size: 14px;">Location: <b>{diag_info['location']}</b></p>
+    </div>
+    """, unsafe_allow_html=True)
+
+    # 3. Prediction
+    st.markdown(f"""
+    <div style="background: #1e293b; border-left: 5px solid {diag_info['status_color']}; padding: 16px 18px; border-radius: 10px; margin-bottom: 14px;">
+        <h4 style="color: #f8fafc; margin: 0 0 8px 0;">🔮 Prediction</h4>
+        <p style="color: #cbd5e1; font-size: 14px; margin: 0 0 8px 0;"><b>Safe Window:</b> {diag_info['safe_window']}</p>
+        <p style="color: #cbd5e1; font-size: 14px; margin: 0 0 8px 0;">{diag_info['prediction']}</p>
+        <p style="color: #38bdf8; font-size: 14px; font-weight: 600; margin: 0;"><b>Action:</b> {diag_info['action']}</p>
+    </div>
+    """, unsafe_allow_html=True)
+    st.stop()
+
 # App Header
 st.markdown("""
 <div style="background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%); padding: 22px 28px; border-radius: 12px; margin-bottom: 24px; border: 1px solid #334155;">
@@ -184,8 +317,9 @@ st.markdown("""
 </div>
 """, unsafe_allow_html=True)
 
-# Auto-refresh so any terminal runs or live updates are detected immediately
-st_autorefresh(interval=1500, key="global_terminal_sync")
+# Auto-refresh only in Live Terminal Sync mode (3s interval so UI always finishes rendering cleanly)
+if st.session_state.get("input_mode_radio", "⚡ Live Terminal & Code Sync") == "⚡ Live Terminal & Code Sync":
+    st_autorefresh(interval=3000, key="global_terminal_sync")
 
 # Sidebar Controls
 st.sidebar.header("⚙️ Motor Parameter Controls")
@@ -210,7 +344,8 @@ if "last_applied_sig" not in st.session_state:
 input_mode = st.sidebar.radio(
     "Input Source Mode:",
     ["⚡ Live Terminal & Code Sync", "📁 Load from Dataset CSV", "🎛️ Simulation Presets"],
-    index=0
+    index=0,
+    key="input_mode_radio"
 )
 
 defaults = {
@@ -225,33 +360,11 @@ defaults = {
 dataset_truth_label = None
 
 if input_mode == "⚡ Live Terminal & Code Sync":
-    t_data = None
-    latest_file = os.path.join(MODELS_DIR, "latest_terminal_prediction.json")
-    
-    # 1. Read local file (on developer laptop)
-    if os.path.exists(latest_file):
-        try:
-            with open(latest_file, 'r') as f:
-                t_data = json.load(f)
-        except Exception:
-            pass
-
-    # 2. Fetch live state from GitHub raw (bridges Streamlit Cloud to local terminal runs without API rate limits)
-    try:
-        import urllib.request
-        import time as _pytime
-        raw_url = f"https://raw.githubusercontent.com/Sushmita-Patil123/motor-fault-detection/main/models/latest_terminal_prediction.json?nocache={int(_pytime.time())}"
-        req = urllib.request.Request(raw_url, headers={'User-Agent': 'Mozilla/5.0', 'Cache-Control': 'no-cache'})
-        with urllib.request.urlopen(req, timeout=2.0) as resp:
-            gh_json = json.loads(resp.read().decode('utf-8'))
-            if t_data is None or float(gh_json.get('timestamp', 0)) >= float(t_data.get('timestamp', 0)):
-                t_data = gh_json
-    except Exception:
-        pass
+    t_data = fetch_latest_live_state()
 
     if t_data:
         try:
-            t_sig = f"terminal_{t_data.get('timestamp')}_{t_data.get('fault')}"
+            t_sig = f"terminal_{t_data.get('timestamp')}_{t_data.get('fault', 'raw')}"
             
             defaults["voltage"]      = float(t_data.get("voltage", 415.0))
             defaults["current_r"]    = float(t_data.get("current_r", 5.25))
@@ -270,11 +383,23 @@ if input_mode == "⚡ Live Terminal & Code Sync":
                 st.session_state["slider_power_input"]  = float(np.clip(defaults["power_input"], 0.0, 8000.0))
                 st.session_state["slider_power_factor"] = float(np.clip(defaults["power_factor"], 0.20, 1.00))
                 st.session_state["last_applied_sig"]    = t_sig
+                st.session_state["last_mqtt_pub_key"]   = (
+                    round(st.session_state["slider_voltage"], 2),
+                    round(st.session_state["slider_current_r"], 3),
+                    round(st.session_state["slider_current_y"], 3),
+                    round(st.session_state["slider_current_b"], 3),
+                    round(st.session_state["slider_rpm"], 1),
+                    round(st.session_state["slider_power_input"], 1),
+                    round(st.session_state["slider_power_factor"], 3),
+                )
 
-            st.sidebar.success(f"🟢 **Live Sync Active:** {t_data.get('fault')} ({t_data.get('health_index')}%)", icon="⚡")
+            label_shown = t_data.get("fault", "MQTT Telemetry")
+            hi_shown = t_data.get("health_index")
+            hi_txt = f" ({hi_shown}%)" if hi_shown is not None else ""
+            st.sidebar.success(f"🟢 **Live MQTT & Terminal Sync:** {label_shown}{hi_txt}", icon="⚡")
             if st.sidebar.button("🔄 Force Sync Now"):
                 st.rerun()
-            st.sidebar.caption("Run code in terminal and this dashboard updates live!")
+            st.sidebar.caption("Run `prediction.py` or `mqtt_publisher.py` to update live!")
         except Exception:
             pass
 
@@ -282,6 +407,7 @@ elif input_mode == "📁 Load from Dataset CSV":
     dataset_choice = st.sidebar.selectbox(
         "Select Saved Dataset:",
         [
+            "🌐 online_induction_motor_dataset.csv (162 Motor Runs)",
             "⚡ excel_sheet2.csv (Lab Under-Voltage & Asymmetry - 7 samples)",
             "🔬 indoor_lab_readings.csv (Real Lab Readings - 10 samples)",
             "📊 induction_motor_electrical_dataset.csv (2,300 records)"
@@ -295,7 +421,9 @@ elif input_mode == "📁 Load from Dataset CSV":
             df_csv = pd.read_csv(uploaded_file)
         st.sidebar.caption(f"Loaded: `{uploaded_file.name}` ({len(df_csv)} records)")
     else:
-        if "excel_sheet2" in dataset_choice:
+        if "online_induction_motor_dataset" in dataset_choice:
+            chosen_path = os.path.join(BASE_DIR, "dataset", "online_induction_motor_dataset.csv")
+        elif "excel_sheet2" in dataset_choice:
             chosen_path = os.path.join(BASE_DIR, "dataset", "excel_sheet2.csv")
         elif "indoor_lab_readings" in dataset_choice:
             chosen_path = os.path.join(BASE_DIR, "dataset", "indoor_lab_readings.csv")
@@ -432,29 +560,57 @@ else:
 diag_info = FAULT_DETAILS.get(pred_class, FAULT_DETAILS['Normal'])
 health_idx = diag_info['health_index']
 
-# ── Sync with Live API / User Interface (100% Exact Mirror) ────
+# ── Sync with MQTT Broker & Live API (100% Exact Mirror) ────
+import time as _sync_time
 sync_ok = False
+mqtt_sync_ok = False
+payload = {
+    **input_dict,
+    'inputs': dict(input_dict),
+    'health_index': float(health_idx),
+    'fault': pred_class,
+    'color': diag_info['status_color'],
+    'location': diag_info['location'],
+    'action': diag_info['action'],
+    'prognosis': diag_info['prediction'],
+    'remaining_window': diag_info['safe_window'],
+    'urgency': diag_info['urgency'],
+    'severity': diag_info['status_badge'],
+    'current_unbalance': round(unbalance_pct, 2),
+    'probabilities': {str(c): round(float(p) * 100, 1) for c, p in prob_dict.items()},
+    'timestamp': _sync_time.time(),
+    'source': 'dashboard_mqtt',
+}
+
+state_key = (
+    round(v_in, 2), round(ir_in, 3), round(iy_in, 3), round(ib_in, 3),
+    round(rpm_in, 1), round(pin_in, 1), round(pf_in, 3)
+)
+if mqtt_bridge is not None and st.session_state.get("last_mqtt_pub_key") != state_key:
+    try:
+        from mqtt_config import TOPIC_PREDICTION, TOPIC_ALERTS
+        mqtt_sync_ok = mqtt_bridge.publish(TOPIC_PREDICTION, payload, retain=True, qos=1)
+        if float(health_idx) < 70:
+            mqtt_bridge.publish(TOPIC_ALERTS, payload, retain=True, qos=1)
+        st.session_state["last_mqtt_pub_key"] = state_key
+    except Exception:
+        mqtt_sync_ok = False
+elif mqtt_bridge is not None:
+    mqtt_sync_ok = mqtt_bridge.connected
+
 try:
     import requests
-    payload = {
-        **input_dict,
-        'health_index': float(health_idx),
-        'fault': pred_class,
-        'location': diag_info['location'],
-        'action': diag_info['action'],
-        'severity': diag_info['status_badge'],
-        'current_unbalance': round(unbalance_pct, 2),
-        'probabilities': {str(c): round(float(p) * 100, 1) for c, p in prob_dict.items()}
-    }
-    res = requests.post("http://localhost:8000/update-telemetry", json=payload, timeout=0.5)
+    res = requests.post("http://localhost:8000/update-telemetry", json=payload, timeout=0.15)
     sync_ok = (res.status_code == 200)
 except Exception:
     sync_ok = False
 
-if sync_ok:
+if mqtt_sync_ok:
+    st.sidebar.success(f"📡 MQTT Synced (Health: {health_idx}%)", icon="✅")
+elif sync_ok:
     st.sidebar.success(f"📡 Synced to User UI (Health: {health_idx}%)", icon="✅")
 else:
-    st.sidebar.caption("💡 User UI connects via `api.py` on port 8000")
+    st.sidebar.caption("💡 Connect via MQTT (`broker.hivemq.com`) or `api.py` (port 8000)")
 
 # If running on local developer machine with git, allow 1-click broadcast to cloud
 if os.path.exists(os.path.join(BASE_DIR, ".git")):
@@ -636,13 +792,22 @@ with tab1:
     tab1_choice = st.radio(
         "Choose Dataset View:", 
         [
+            "🌐 Online Induction Motor Dataset (162 Runs)",
             "⚡ Excel Sheet 2 (Lab Under-Voltage & Asymmetry)",
             "🔬 Indoor Lab Readings (Real Experiment)", 
             "📊 Full Synthetic Dataset (2,300 Records)"
         ], 
         horizontal=True
     )
-    if "Excel Sheet 2" in tab1_choice:
+    if "Online Induction Motor Dataset" in tab1_choice:
+        online_ds_path = os.path.join(BASE_DIR, "dataset", "online_induction_motor_dataset.csv")
+        if os.path.exists(online_ds_path):
+            df_online = pd.read_csv(online_ds_path)
+            st.dataframe(df_online, use_container_width=True)
+            st.caption(f"Showing all {len(df_online)} motor runs extracted from: `online_induction_motor_dataset/` (ccs0.csv – ccs169.csv)")
+        else:
+            st.warning("Online induction motor dataset file not found.")
+    elif "Excel Sheet 2" in tab1_choice:
         sheet2_path = os.path.join(BASE_DIR, "dataset", "excel_sheet2.csv")
         if os.path.exists(sheet2_path):
             df_s2 = pd.read_csv(sheet2_path)

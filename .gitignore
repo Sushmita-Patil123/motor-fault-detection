@@ -29,3 +29,6 @@ feature_time_48k_2048_load_1.csv
 
 # Unnecessary image
 1.JPG
+
+# Raw multi-file online induction motor dataset (142MB; summarized in dataset/online_induction_motor_dataset.csv)
+online_induction_motor_dataset/
